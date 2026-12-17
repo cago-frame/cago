@@ -122,9 +122,10 @@ func New(opts ...Option) (broker2.Broker, error) {
 			case "Subscribe":
 				event := ctx.Args(1).(broker2.Event)
 				soptions := ctx.Args(2).(broker2.SubscribeOptions)
-				// 旧消息没有 Header，Extract 对 nil map 是安全的（取不到就新开一条 trace）
-				remote := otel.GetTextMapPropagator().Extract(context.Background(),
-					propagation.MapCarrier(event.Message().Header))
+				// 旧消息没有 Header，Extract 对 nil map 是安全的（取不到就新开一条 trace）。
+				// 基底用 sctx 而不是 Background：Extract 只负责把远程 span context 读出来，sctx 里的
+				// 值（logger 等）要原样留给消费方。
+				remote := otel.GetTextMapPropagator().Extract(sctx, propagation.MapCarrier(event.Message().Header))
 				opts := []trace.SpanStartOption{
 					trace.WithAttributes(
 						attribute.String("messaging.system", ret.String()),
@@ -145,6 +146,9 @@ func New(opts ...Option) (broker2.Broker, error) {
 					if sc := trace.SpanContextFromContext(remote); sc.IsValid() {
 						opts = append(opts, trace.WithLinks(trace.Link{SpanContext: sc}))
 					}
+					// 订阅方拿到的 ctx 上可能已经挂着一个 span（注册时传入的 ctx），这里一并清掉，
+					// 保证重投一定是新 trace；只清 span，值保留。
+					sctx = trace.ContextWithSpanContext(sctx, trace.SpanContext{})
 				} else {
 					// 首次投递照旧接上发布方，能看出这条消息是被哪个请求触发的
 					sctx = remote

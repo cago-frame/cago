@@ -195,3 +195,57 @@ func TestTrace_RedeliveryStartsNewTraceAndLinksToTrigger(t *testing.T) {
 	assert.EqualValues(t, 3, v.AsInt64())
 	assert.True(t, trace.SpanFromContext(handlerCtx).SpanContext().IsValid())
 }
+
+// Extract 的基底必须是调用方 ctx：换成 context.Background() 会把订阅方 ctx 里的值
+// （logger 等）丢掉，消费函数的日志就会退回默认 logger。
+type ctxMarkerKey struct{}
+
+func TestTrace_SubscribeKeepsCallerContextValues(t *testing.T) {
+	mem, b, rec := newTracedBroker(t)
+
+	var firstCtx, retryCtx context.Context
+	_, err := b.Subscribe(context.Background(), "script.icon_fetch", func(ctx context.Context, ev broker2.Event) error {
+		if ev.Attempted() > 1 {
+			retryCtx = ctx
+		} else {
+			firstCtx = ctx
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, b.Publish(context.Background(), "script.icon_fetch", &broker2.Message{Body: []byte("x")}))
+
+	callerCtx := context.WithValue(context.Background(), ctxMarkerKey{}, "kept")
+	require.NoError(t, mem.handler(callerCtx, &memEvent{topic: "script.icon_fetch", msg: mem.published, attempted: 1}))
+	require.NoError(t, mem.handler(callerCtx, &memEvent{topic: "script.icon_fetch", msg: mem.published, attempted: 2}))
+
+	assert.Equal(t, "kept", firstCtx.Value(ctxMarkerKey{}), "首次投递不能丢掉调用方 ctx 的值")
+	assert.Equal(t, "kept", retryCtx.Value(ctxMarkerKey{}), "重投同样不能丢掉调用方 ctx 的值")
+	_ = rec
+}
+
+// 订阅方传入的 ctx 上如果已经挂了 span（注册时的 ctx 可能带着），重投也不能继承它，
+// 否则又回到「一条 trace 被无限续命」。
+func TestTrace_RedeliveryDropsCallerSpan(t *testing.T) {
+	mem, b, rec := newTracedBroker(t)
+	_, err := b.Subscribe(context.Background(), "script.icon_fetch", func(context.Context, broker2.Event) error { return nil })
+	require.NoError(t, err)
+	require.NoError(t, b.Publish(context.Background(), "script.icon_fetch", &broker2.Message{Body: []byte("x")}))
+	producer := spanByKind(rec.Ended(), trace.SpanKindProducer)
+	require.NotNil(t, producer)
+
+	callerSpanCtx := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		SpanID:     trace.SpanID{1, 2, 3, 4, 5, 6, 7, 8},
+		TraceFlags: trace.FlagsSampled,
+	})
+	callerCtx := trace.ContextWithSpanContext(context.Background(), callerSpanCtx)
+	require.NoError(t, mem.handler(callerCtx, &memEvent{topic: "script.icon_fetch", msg: mem.published, attempted: 3}))
+
+	consumer := spanByKind(rec.Ended(), trace.SpanKindConsumer)
+	require.NotNil(t, consumer)
+	assert.NotEqual(t, callerSpanCtx.TraceID(), consumer.SpanContext().TraceID(), "重投不能继承订阅方 ctx 上的 span")
+	assert.False(t, consumer.Parent().IsValid())
+	require.Len(t, consumer.Links(), 1, "重投仍要 link 回触发方")
+	assert.Equal(t, producer.SpanContext().TraceID(), consumer.Links()[0].SpanContext.TraceID())
+}
