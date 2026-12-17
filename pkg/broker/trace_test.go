@@ -98,7 +98,7 @@ func TestTrace_PublishInjectsContextAndConsumerContinuesTrace(t *testing.T) {
 	require.NotNil(t, mem.published.Header)
 	assert.NotEmpty(t, mem.published.Header["traceparent"], "Publish 应把链路上下文注入消息头")
 
-	require.NoError(t, mem.handler(context.Background(), &memEvent{topic: "script.create", msg: mem.published, attempted: 2}))
+	require.NoError(t, mem.handler(context.Background(), &memEvent{topic: "script.create", msg: mem.published, attempted: 1}))
 
 	producer := spanByKind(rec.Ended(), trace.SpanKindProducer)
 	consumer := spanByKind(rec.Ended(), trace.SpanKindConsumer)
@@ -110,7 +110,7 @@ func TestTrace_PublishInjectsContextAndConsumerContinuesTrace(t *testing.T) {
 	assert.True(t, strings.Contains(producer.Name(), "script.create"), "生产 span 名应带 topic，实际 %q", producer.Name())
 	v, ok := attr(consumer, "messaging.attempted")
 	require.True(t, ok)
-	assert.EqualValues(t, 2, v.AsInt64())
+	assert.EqualValues(t, 1, v.AsInt64())
 	assert.Equal(t, codes.Unset, consumer.Status().Code)
 	assert.True(t, trace.SpanFromContext(handlerCtx).SpanContext().IsValid(), "handler 拿到的 ctx 应带消费 span")
 }
@@ -159,4 +159,39 @@ func TestTrace_NoTracerKeepsBehaviour(t *testing.T) {
 	require.NoError(t, mem.handler(context.Background(), &memEvent{topic: "t", msg: mem.published}))
 	assert.True(t, called)
 	assert.Nil(t, mem.published.Header, "未配置链路追踪时不应改动消息")
+}
+
+// NSQ 重投是把**同一条消息**重新投递：Header 里的 traceparent 一个字节都不变，只有 Attempts 自增。
+// 如果重投也 Extract 同一个 traceparent，5 次退避重投（90/180/270/360s）就会把原请求那条 trace
+// 拉长到十几分钟——线上实测 icon_fetch 一个失败消息 5 次重投把 trace 撑到 1164s，而真实请求
+// 只有 17ms。所以重投要新开一条 trace，用 link 指回触发它的那条，首次投递仍接上发布方。
+func TestTrace_RedeliveryStartsNewTraceAndLinksToTrigger(t *testing.T) {
+	mem, b, rec := newTracedBroker(t)
+
+	var handlerCtx context.Context
+	_, err := b.Subscribe(context.Background(), "script.icon_fetch", func(ctx context.Context, _ broker2.Event) error {
+		handlerCtx = ctx
+		return nil
+	})
+	require.NoError(t, err)
+	require.NoError(t, b.Publish(context.Background(), "script.icon_fetch", &broker2.Message{Body: []byte("x")}))
+	producer := spanByKind(rec.Ended(), trace.SpanKindProducer)
+	require.NotNil(t, producer)
+
+	// 第 3 次投递（重投）
+	require.NoError(t, mem.handler(context.Background(), &memEvent{topic: "script.icon_fetch", msg: mem.published, attempted: 3}))
+
+	consumer := spanByKind(rec.Ended(), trace.SpanKindConsumer)
+	require.NotNil(t, consumer)
+	assert.NotEqual(t, producer.SpanContext().TraceID(), consumer.SpanContext().TraceID(),
+		"重投必须新开一条 trace，不能续在原请求的 trace 上")
+	assert.False(t, consumer.Parent().IsValid(), "重投的消费 span 不应带 parent（否则又回到原 trace）")
+	links := consumer.Links()
+	require.Len(t, links, 1, "重投应留下一根指回触发方的 link")
+	assert.Equal(t, producer.SpanContext().TraceID(), links[0].SpanContext.TraceID())
+	assert.Equal(t, producer.SpanContext().SpanID(), links[0].SpanContext.SpanID())
+	v, ok := attr(consumer, "messaging.attempted")
+	require.True(t, ok)
+	assert.EqualValues(t, 3, v.AsInt64())
+	assert.True(t, trace.SpanFromContext(handlerCtx).SpanContext().IsValid())
 }

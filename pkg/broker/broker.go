@@ -123,8 +123,9 @@ func New(opts ...Option) (broker2.Broker, error) {
 				event := ctx.Args(1).(broker2.Event)
 				soptions := ctx.Args(2).(broker2.SubscribeOptions)
 				// 旧消息没有 Header，Extract 对 nil map 是安全的（取不到就新开一条 trace）
-				sctx = otel.GetTextMapPropagator().Extract(sctx, propagation.MapCarrier(event.Message().Header))
-				sctx, span := options.tracer.Start(sctx, "Broker.Subscribe "+event.Topic(),
+				remote := otel.GetTextMapPropagator().Extract(context.Background(),
+					propagation.MapCarrier(event.Message().Header))
+				opts := []trace.SpanStartOption{
 					trace.WithAttributes(
 						attribute.String("messaging.system", ret.String()),
 						attribute.String("messaging.operation", "process"),
@@ -134,7 +135,21 @@ func New(opts ...Option) (broker2.Broker, error) {
 						attribute.Int("messaging.attempted", event.Attempted()),
 					),
 					trace.WithSpanKind(trace.SpanKindConsumer),
-				)
+				}
+				if event.Attempted() > 1 {
+					// 重投是**同一条消息**再投一次：Body/Header 一个字节都不变，只有 Attempts 自增，
+					// 所以每次重投 Extract 到的 traceparent 都一样。若照旧续在它上面，一次失败消息的
+					// 5 次退避重投（90/180/270/360s）就会全部追加进原请求那条 trace，把 trace 时长撑到
+					// 十几分钟（线上实测 icon_fetch 1164s，而真实请求只有 17ms），所有按耗时看的指标失真。
+					// 这里让重投新开一条 trace，并用 link 指回触发它的那条，因果仍然可追。
+					if sc := trace.SpanContextFromContext(remote); sc.IsValid() {
+						opts = append(opts, trace.WithLinks(trace.Link{SpanContext: sc}))
+					}
+				} else {
+					// 首次投递照旧接上发布方，能看出这条消息是被哪个请求触发的
+					sctx = remote
+				}
+				sctx, span := options.tracer.Start(sctx, "Broker.Subscribe "+event.Topic(), opts...)
 				defer span.End()
 				sctx = logger.WithContextLogger(sctx, logger.Ctx(sctx).With(
 					trace2.LoggerLabel(sctx)...,
